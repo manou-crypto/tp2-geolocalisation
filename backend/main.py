@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 from datetime import datetime, timezone
+import inspect
 import os
 from pathlib import Path
 from typing import Any
@@ -96,13 +97,16 @@ def create_app(db_path: str | Path | None = None) -> FastAPI:
     origins_env = os.getenv("CORS_ORIGINS", "*").strip()
     allow_origins = [o.strip() for o in origins_env.split(",") if o.strip()] if origins_env != "*" else ["*"]
 
-    application.add_middleware(
-        CORSMiddleware,
-        allow_origins=allow_origins,
-        allow_credentials=False,
-        allow_methods=["*"],
-        allow_headers=["*"],
-    )
+    cors_kwargs: dict[str, Any] = {
+        "allow_origins": allow_origins,
+        "allow_credentials": False,
+        "allow_methods": ["*"],
+        "allow_headers": ["*"],
+    }
+    if "allow_private_network" in inspect.signature(CORSMiddleware.__init__).parameters:
+        cors_kwargs["allow_private_network"] = True
+
+    application.add_middleware(CORSMiddleware, **cors_kwargs)
 
     async def _enregistrer_et_diffuser(p: Position) -> dict[str, Any]:
         if p.accuracy > SEUIL_PRECISION_MAX_M:

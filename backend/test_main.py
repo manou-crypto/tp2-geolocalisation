@@ -145,3 +145,15 @@ def test_api_validation_stockage_geojson_georeperage_et_websocket(tmp_path):
         assert len(gj["geometry"]["coordinates"]) == 3
         assert gj["geometry"]["coordinates"][0] == [c_lon, c_lat]
         assert gj["properties"]["count"] == 3
+
+        # 5. Préflight Private Network Access (HTTPS Vercel -> http://127.0.0.1:8000)
+        r_pna = client.options(
+            "/api/geofence",
+            headers={
+                "Origin": "https://tp2-geolocalisation.vercel.app",
+                "Access-Control-Request-Method": "GET",
+                "Access-Control-Request-Private-Network": "true",
+            },
+        )
+        assert r_pna.status_code == 200
+        assert r_pna.headers.get("access-control-allow-private-network") == "true"

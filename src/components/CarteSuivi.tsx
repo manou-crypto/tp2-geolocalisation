@@ -10,6 +10,7 @@ interface CarteSuiviProps {
   traces: Record<string, [number, number][]>;
   terminaux: Record<string, DeviceSummary>;
   selectedDevice: string;
+  recenterTick?: number;
 }
 
 function formaterHeure(tsIso: string): string {
@@ -23,6 +24,7 @@ export default function CarteSuivi({
   traces,
   terminaux,
   selectedDevice,
+  recenterTick = 0,
 }: CarteSuiviProps) {
   const conteneurRef = useRef<HTMLDivElement | null>(null);
   const carteRef = useRef<L.Map | null>(null);
@@ -45,13 +47,19 @@ export default function CarteSuivi({
     calquesTerminauxRef.current = L.layerGroup().addTo(carte);
     carteRef.current = carte;
 
+    const timerTaille = window.setTimeout(() => {
+      carte.invalidateSize();
+    }, 50);
+
     return () => {
+      window.clearTimeout(timerTaille);
       carte.remove();
       carteRef.current = null;
       polygoneRef.current = null;
       calquesTerminauxRef.current = null;
       marqueursRef.current = {};
       polylinesRef.current = {};
+      centrePrecedentRef.current = "";
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
@@ -66,21 +74,31 @@ export default function CarteSuivi({
     }
 
     polygoneRef.current = L.polygon(zone.polygone, {
-      color: "#059669",
-      weight: 2.5,
+      color: "#047857",
+      weight: 3,
       fillColor: "#10b981",
-      fillOpacity: 0.14,
-      dashArray: "6, 4",
+      fillOpacity: 0.2,
+      dashArray: "8, 5",
     })
       .addTo(carte)
       .bindTooltip(`Enceinte : ${zone.nom}`, { sticky: true });
 
-    const cleCentre = `${zone.centre[0]},${zone.centre[1]}`;
+    const cleCentre = `${zone.centre[0]},${zone.centre[1]}|${zone.polygone.length}`;
     if (centrePrecedentRef.current !== cleCentre) {
       centrePrecedentRef.current = cleCentre;
       carte.fitBounds(polygoneRef.current.getBounds(), { padding: [35, 35] });
     }
   }, [zone]);
+
+  // Recentrage manuel à la demande
+  useEffect(() => {
+    if (recenterTick <= 0) return;
+    const carte = carteRef.current;
+    const polygone = polygoneRef.current;
+    if (carte && polygone) {
+      carte.fitBounds(polygone.getBounds(), { padding: [35, 35] });
+    }
+  }, [recenterTick]);
 
   // Mise à jour des traces et marqueurs en temps réel
   useEffect(() => {
