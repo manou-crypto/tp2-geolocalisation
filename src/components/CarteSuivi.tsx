@@ -28,87 +28,86 @@ export default function CarteSuivi({
 }: CarteSuiviProps) {
   const conteneurRef = useRef<HTMLDivElement | null>(null);
   const carteRef = useRef<L.Map | null>(null);
-  const polygoneRef = useRef<L.Polygon | null>(null);
+  const formeZoneRef = useRef<L.Polygon | L.Circle | null>(null);
   const calquesTerminauxRef = useRef<L.LayerGroup | null>(null);
-  const marqueursRef = useRef<Record<string, L.CircleMarker>>({});
-  const polylinesRef = useRef<Record<string, L.Polyline>>({});
-  const centrePrecedentRef = useRef<string>("");
+  const cleZonePrecedenteRef = useRef<string>("");
 
-  // Initialisation unique de la carte Leaflet
   useEffect(() => {
     if (!conteneurRef.current || carteRef.current) return;
 
     const carte = L.map(conteneurRef.current).setView(zone.centre, 15);
     L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", {
       maxZoom: 19,
-      attribution: "&copy; contributeurs OpenStreetMap",
+      attribution: "&copy; OpenStreetMap",
     }).addTo(carte);
 
     calquesTerminauxRef.current = L.layerGroup().addTo(carte);
     carteRef.current = carte;
 
-    const timerTaille = window.setTimeout(() => {
-      carte.invalidateSize();
-    }, 50);
+    const timerTaille = window.setTimeout(() => carte.invalidateSize(), 60);
 
     return () => {
       window.clearTimeout(timerTaille);
       carte.remove();
       carteRef.current = null;
-      polygoneRef.current = null;
+      formeZoneRef.current = null;
       calquesTerminauxRef.current = null;
-      marqueursRef.current = {};
-      polylinesRef.current = {};
-      centrePrecedentRef.current = "";
+      cleZonePrecedenteRef.current = "";
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // Mise à jour du polygone d'enceinte
   useEffect(() => {
     const carte = carteRef.current;
     if (!carte) return;
 
-    if (polygoneRef.current) {
-      polygoneRef.current.remove();
+    if (formeZoneRef.current) {
+      formeZoneRef.current.remove();
     }
 
-    polygoneRef.current = L.polygon(zone.polygone, {
-      color: "#047857",
+    const styleZone = {
+      color: "#059669",
       weight: 3,
       fillColor: "#10b981",
-      fillOpacity: 0.2,
+      fillOpacity: 0.18,
       dashArray: "8, 5",
-    })
-      .addTo(carte)
-      .bindTooltip(`Enceinte : ${zone.nom}`, { sticky: true });
+    };
 
-    const cleCentre = `${zone.centre[0]},${zone.centre[1]}|${zone.polygone.length}`;
-    if (centrePrecedentRef.current !== cleCentre) {
-      centrePrecedentRef.current = cleCentre;
-      carte.fitBounds(polygoneRef.current.getBounds(), { padding: [35, 35] });
+    if (zone.type === "cercle" && zone.rayon_m) {
+      formeZoneRef.current = L.circle(zone.centre, {
+        ...styleZone,
+        radius: zone.rayon_m,
+      })
+        .addTo(carte)
+        .bindTooltip(zone.nom, { sticky: true });
+    } else {
+      formeZoneRef.current = L.polygon(zone.polygone, styleZone)
+        .addTo(carte)
+        .bindTooltip(zone.nom, { sticky: true });
+    }
+
+    const cle = `${zone.type}|${zone.centre[0]},${zone.centre[1]}|${zone.rayon_m ?? ""}|${zone.polygone.length}`;
+    if (cleZonePrecedenteRef.current !== cle) {
+      cleZonePrecedenteRef.current = cle;
+      carte.fitBounds(formeZoneRef.current.getBounds(), { padding: [36, 36] });
     }
   }, [zone]);
 
-  // Recentrage manuel à la demande
   useEffect(() => {
     if (recenterTick <= 0) return;
     const carte = carteRef.current;
-    const polygone = polygoneRef.current;
-    if (carte && polygone) {
-      carte.fitBounds(polygone.getBounds(), { padding: [35, 35] });
+    const forme = formeZoneRef.current;
+    if (carte && forme) {
+      carte.fitBounds(forme.getBounds(), { padding: [36, 36] });
     }
   }, [recenterTick]);
 
-  // Mise à jour des traces et marqueurs en temps réel
   useEffect(() => {
     const carte = carteRef.current;
     const groupe = calquesTerminauxRef.current;
     if (!carte || !groupe) return;
 
     groupe.clearLayers();
-    marqueursRef.current = {};
-    polylinesRef.current = {};
 
     const ids = new Set([...Object.keys(traces), ...Object.keys(terminaux)]);
     ids.forEach((id) => {
@@ -116,12 +115,11 @@ export default function CarteSuivi({
 
       const pts = traces[id] || [];
       if (pts.length > 0) {
-        const ligne = L.polyline(pts, {
+        L.polyline(pts, {
           color: "#2563eb",
           weight: 4,
           opacity: 0.85,
         }).addTo(groupe);
-        polylinesRef.current[id] = ligne;
       }
 
       const dernier = terminaux[id];
@@ -134,35 +132,39 @@ export default function CarteSuivi({
         const marqueur = L.circleMarker(coord, {
           radius: 9,
           color: "#ffffff",
-          weight: 2.5,
-          fillColor: dedans ? "#2563eb" : "#dc2626",
+          weight: 3,
+          fillColor: dedans ? "#2563eb" : "#e11d48",
           fillOpacity: 1,
         }).addTo(groupe);
 
         const vitesseTxt =
           dernier?.speed !== null && dernier?.speed !== undefined
             ? `${dernier.speed.toFixed(1)} km/h`
-            : "0,0 km/h";
+            : "0 km/h";
         const heureTxt = dernier ? formaterHeure(dernier.ts) : "—";
         const etatTxt =
           dernier?.dedans === false
-            ? '<span style="color:#dc2626;font-weight:600">Hors enceinte</span>'
-            : '<span style="color:#059669;font-weight:600">Dans l\'enceinte</span>';
+            ? '<span style="color:#e11d48;font-weight:600">Hors périmètre</span>'
+            : '<span style="color:#059669;font-weight:600">Dans le périmètre</span>';
 
         marqueur.bindPopup(
-          `<div style="min-width:165px;font-size:13px">` +
-            `<strong>${id}</strong><br>` +
+          `<div style="min-width:170px;font-size:13px;line-height:1.5">` +
+            `<strong style="font-size:14px">${id}</strong><br>` +
             `Heure : ${heureTxt}<br>` +
             `Vitesse : ${vitesseTxt}<br>` +
-            `Précision : ${dernier ? `${dernier.accuracy.toFixed(1)} m` : "—"}<br>` +
-            `Zone : ${etatTxt}` +
+            `Précision : ${dernier ? `±${Math.round(dernier.accuracy)} m` : "—"}<br>` +
+            `${etatTxt}` +
             `</div>`
         );
         marqueur.bindTooltip(`${id} · ${vitesseTxt}`, { direction: "top" });
-        marqueursRef.current[id] = marqueur;
       }
     });
   }, [traces, terminaux, selectedDevice]);
 
-  return <div ref={conteneurRef} className="h-[540px] w-full rounded-xl border border-slate-200 z-0" />;
+  return (
+    <div
+      ref={conteneurRef}
+      className="h-[460px] lg:h-[580px] w-full rounded-3xl overflow-hidden border border-slate-200/80 shadow-sm z-0"
+    />
+  );
 }

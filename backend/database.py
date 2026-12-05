@@ -1,4 +1,4 @@
-"""Couche de persistance SQLite pour le TP 2 (positions, état et événements)."""
+"""Couche de persistance SQLite (positions, géorepérage, zone et journal d'activité)."""
 
 from __future__ import annotations
 
@@ -15,8 +15,16 @@ from geofence import EtatTerminal, ZONE_PAR_DEFAUT
 DB_PATH_DEFAUT = Path(__file__).with_name("suivi_gps.db")
 
 
+def maintenant_iso() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+
+def aujourd_hui() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%d")
+
+
 class BasePositions:
-    """Gestionnaire SQLite de la table `position` et du géorepérage."""
+    """Gestionnaire SQLite du système de suivi."""
 
     def __init__(self, db_path: str | Path = DB_PATH_DEFAUT) -> None:
         self.db_path = Path(db_path)
@@ -32,9 +40,10 @@ class BasePositions:
         finally:
             conn.close()
 
+    # ------------------------------------------------------------------ schéma
     def _init_schema(self) -> None:
         with self._connexion() as conn:
-            conn.execute(
+            conn.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS position (
                     id        INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -44,28 +53,17 @@ class BasePositions:
                     lon       REAL NOT NULL,
                     accuracy  REAL NOT NULL,
                     speed     REAL
-                )
-                """
-            )
-            conn.execute(
-                """
-                CREATE INDEX IF NOT EXISTS idx_position_device_ts
-                ON position (device_id, ts)
-                """
-            )
-            conn.execute(
-                """
+                );
+                CREATE INDEX IF NOT EXISTS idx_position_device_ts ON position (device_id, ts);
+
                 CREATE TABLE IF NOT EXISTS geofence_state (
                     device_id         TEXT PRIMARY KEY,
                     etat_confirme     INTEGER NOT NULL,
                     etat_candidat     INTEGER,
                     compteur_candidat INTEGER NOT NULL DEFAULT 0,
                     updated_at        TEXT NOT NULL
-                )
-                """
-            )
-            conn.execute(
-                """
+                );
+
                 CREATE TABLE IF NOT EXISTS geofence_event (
                     id         INTEGER PRIMARY KEY AUTOINCREMENT,
                     device_id  TEXT NOT NULL,
@@ -74,30 +72,52 @@ class BasePositions:
                     zone_nom   TEXT NOT NULL,
                     lat        REAL NOT NULL,
                     lon        REAL NOT NULL
-                )
-                """
-            )
-            conn.execute(
-                """
+                );
+
                 CREATE TABLE IF NOT EXISTS geofence_config (
                     id        INTEGER PRIMARY KEY CHECK (id = 1),
                     nom       TEXT NOT NULL,
                     centre    TEXT NOT NULL,
                     polygone  TEXT NOT NULL
-                )
+                );
+
+                CREATE TABLE IF NOT EXISTS journal (
+                    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+                    ts         TEXT NOT NULL,
+                    niveau     TEXT NOT NULL,
+                    categorie  TEXT NOT NULL,
+                    message    TEXT NOT NULL,
+                    device_id  TEXT
+                );
                 """
             )
-            existe = conn.execute("SELECT 1 FROM geofence_config WHERE id = 1").fetchone()
-            if not existe:
+
+            # Migration douce : type de zone et rayon pour les cercles
+            colonnes = {r["name"] for r in conn.execute("PRAGMA table_info(geofence_config)")}
+            if "type" not in colonnes:
+                conn.execute("ALTER TABLE geofence_config ADD COLUMN type TEXT NOT NULL DEFAULT 'polygone'")
+            if "rayon_m" not in colonnes:
+                conn.execute("ALTER TABLE geofence_config ADD COLUMN rayon_m REAL")
+            if "updated_at" not in colonnes:
+                conn.execute("ALTER TABLE geofence_config ADD COLUMN updated_at TEXT")
+
+            if not conn.execute("SELECT 1 FROM geofence_config WHERE id = 1").fetchone():
                 conn.execute(
-                    "INSERT INTO geofence_config (id, nom, centre, polygone) VALUES (1, ?, ?, ?)",
+                    """
+                    INSERT INTO geofence_config (id, nom, centre, polygone, type, rayon_m, updated_at)
+                    VALUES (1, ?, ?, ?, ?, ?, ?)
+                    """,
                     (
                         ZONE_PAR_DEFAUT["nom"],
                         json.dumps(ZONE_PAR_DEFAUT["centre"]),
                         json.dumps(ZONE_PAR_DEFAUT["polygone"]),
+                        ZONE_PAR_DEFAUT["type"],
+                        ZONE_PAR_DEFAUT["rayon_m"],
+                        maintenant_iso(),
                     ),
                 )
 
+    # --------------------------------------------------------------- positions
     def inserer_position(
         self,
         device_id: str,
@@ -109,17 +129,13 @@ class BasePositions:
     ) -> int:
         with self._connexion() as conn:
             cur = conn.execute(
-                """
-                INSERT INTO position (device_id, ts, lat, lon, accuracy, speed)
-                VALUES (?, ?, ?, ?, ?, ?)
-                """,
+                "INSERT INTO position (device_id, ts, lat, lon, accuracy, speed) VALUES (?, ?, ?, ?, ?, ?)",
                 (device_id, ts_iso, lat, lon, accuracy, speed),
             )
             return int(cur.lastrowid)
 
     def positions_du_jour(self, device_id: str, date_iso: str | None = None) -> list[dict]:
-        """Renvoie les positions d'un terminal pour la journée `YYYY-MM-DD` (UTC)."""
-        jour = date_iso or datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        jour = date_iso or aujourd_hui()
         with self._connexion() as conn:
             rows = conn.execute(
                 """
@@ -133,8 +149,7 @@ class BasePositions:
         return [dict(r) for r in rows]
 
     def lister_terminaux_du_jour(self, date_iso: str | None = None) -> list[dict]:
-        """Renvoie la dernière position connue de chaque terminal actif dans la journée."""
-        jour = date_iso or datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        jour = date_iso or aujourd_hui()
         with self._connexion() as conn:
             rows = conn.execute(
                 """
@@ -159,6 +174,7 @@ class BasePositions:
             resultats.append(item)
         return resultats
 
+    # ------------------------------------------------------------ géorepérage
     def appliquer_georeperage(
         self,
         device_id: str,
@@ -168,23 +184,13 @@ class BasePositions:
         dedans_actuel: bool,
         zone_nom: str,
     ) -> tuple[bool, str | None]:
-        """Met à jour l'état du terminal avec confirmation sur 2 positions consécutives.
-
-        Renvoie `(etat_confirme, evenement)` où `evenement` vaut `'ENTREE'`,
-        `'SORTIE'` ou `None`.
-        """
         with self._connexion() as conn:
             row = conn.execute(
-                """
-                SELECT etat_confirme, etat_candidat, compteur_candidat
-                FROM geofence_state
-                WHERE device_id = ?
-                """,
+                "SELECT etat_confirme, etat_candidat, compteur_candidat FROM geofence_state WHERE device_id = ?",
                 (device_id,),
             ).fetchone()
 
             if row is None:
-                # Première position connue : on initialise l'état sans émettre d'alerte
                 conn.execute(
                     """
                     INSERT INTO geofence_state (device_id, etat_confirme, etat_candidat, compteur_candidat, updated_at)
@@ -196,9 +202,7 @@ class BasePositions:
 
             etat = EtatTerminal(
                 etat_confirme=bool(row["etat_confirme"]),
-                etat_candidat=(
-                    bool(row["etat_candidat"]) if row["etat_candidat"] is not None else None
-                ),
+                etat_candidat=bool(row["etat_candidat"]) if row["etat_candidat"] is not None else None,
                 compteur_candidat=int(row["compteur_candidat"]),
             )
             evenement = etat.mettre_a_jour(dedans_actuel)
@@ -234,9 +238,7 @@ class BasePositions:
             rows = conn.execute(
                 """
                 SELECT id, device_id, ts, evenement, zone_nom, lat, lon
-                FROM geofence_event
-                ORDER BY id DESC
-                LIMIT ?
+                FROM geofence_event ORDER BY id DESC LIMIT ?
                 """,
                 (limite,),
             ).fetchall()
@@ -245,20 +247,97 @@ class BasePositions:
     def obtenir_zone(self) -> dict:
         with self._connexion() as conn:
             row = conn.execute(
-                "SELECT nom, centre, polygone FROM geofence_config WHERE id = 1"
+                "SELECT nom, centre, polygone, type, rayon_m, updated_at FROM geofence_config WHERE id = 1"
             ).fetchone()
         return {
             "nom": row["nom"],
+            "type": row["type"] or "polygone",
             "centre": json.loads(row["centre"]),
             "polygone": json.loads(row["polygone"]),
+            "rayon_m": row["rayon_m"],
+            "updated_at": row["updated_at"],
         }
 
-    def definir_zone(self, nom: str, centre: list[float], polygone: list[list[float]]) -> dict:
+    def definir_zone(
+        self,
+        nom: str,
+        type_zone: str,
+        centre: list[float],
+        polygone: list[list[float]],
+        rayon_m: float | None,
+    ) -> dict:
+        ts = maintenant_iso()
         with self._connexion() as conn:
             conn.execute(
-                "UPDATE geofence_config SET nom = ?, centre = ?, polygone = ? WHERE id = 1",
-                (nom, json.dumps(centre), json.dumps(polygone)),
+                """
+                UPDATE geofence_config
+                SET nom = ?, centre = ?, polygone = ?, type = ?, rayon_m = ?, updated_at = ?
+                WHERE id = 1
+                """,
+                (nom, json.dumps(centre), json.dumps(polygone), type_zone, rayon_m, ts),
             )
-            # Réinitialise les états en cours lors d'un changement de zone
+            # Les états précédents n'ont plus de sens avec une nouvelle zone
             conn.execute("DELETE FROM geofence_state")
-        return {"nom": nom, "centre": centre, "polygone": polygone}
+        return self.obtenir_zone()
+
+    # ------------------------------------------------------------------ résumé
+    def resume_du_jour(self) -> dict:
+        jour = aujourd_hui()
+        with self._connexion() as conn:
+            nb_terminaux = conn.execute(
+                "SELECT COUNT(DISTINCT device_id) FROM position WHERE substr(ts, 1, 10) = ?", (jour,)
+            ).fetchone()[0]
+            nb_positions = conn.execute(
+                "SELECT COUNT(*) FROM position WHERE substr(ts, 1, 10) = ?", (jour,)
+            ).fetchone()[0]
+            nb_alertes = conn.execute(
+                "SELECT COUNT(*) FROM geofence_event WHERE substr(ts, 1, 10) = ?", (jour,)
+            ).fetchone()[0]
+        return {
+            "date": jour,
+            "terminaux": nb_terminaux,
+            "positions": nb_positions,
+            "alertes": nb_alertes,
+        }
+
+    # ----------------------------------------------------------------- journal
+    def ajouter_journal(
+        self,
+        niveau: str,
+        categorie: str,
+        message: str,
+        device_id: str | None = None,
+    ) -> dict:
+        entree = {
+            "ts": maintenant_iso(),
+            "niveau": niveau,
+            "categorie": categorie,
+            "message": message,
+            "device_id": device_id,
+        }
+        with self._connexion() as conn:
+            cur = conn.execute(
+                "INSERT INTO journal (ts, niveau, categorie, message, device_id) VALUES (?, ?, ?, ?, ?)",
+                (entree["ts"], niveau, categorie, message, device_id),
+            )
+            entree["id"] = int(cur.lastrowid)
+            # Rotation : on conserve les 5 000 dernières lignes
+            conn.execute(
+                "DELETE FROM journal WHERE id <= (SELECT MAX(id) FROM journal) - 5000"
+            )
+        return entree
+
+    def lister_journal(self, limite: int = 200, apres_id: int = 0) -> list[dict]:
+        with self._connexion() as conn:
+            rows = conn.execute(
+                """
+                SELECT id, ts, niveau, categorie, message, device_id
+                FROM journal WHERE id > ? ORDER BY id DESC LIMIT ?
+                """,
+                (apres_id, limite),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def vider_journal(self) -> None:
+        with self._connexion() as conn:
+            conn.execute("DELETE FROM journal")

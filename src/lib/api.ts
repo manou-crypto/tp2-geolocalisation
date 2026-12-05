@@ -11,8 +11,12 @@ export interface PositionPayload {
 
 export interface ZoneGeofence {
   nom: string;
+  type: "polygone" | "cercle";
   centre: [number, number];
   polygone: [number, number][];
+  rayon_m?: number | null;
+  surface_m2?: number;
+  updated_at?: string | null;
 }
 
 export interface DeviceSummary {
@@ -49,6 +53,24 @@ export interface AlerteEvent {
   lon: number;
 }
 
+export interface JournalEntry {
+  id: number;
+  ts: string;
+  niveau: "info" | "warn" | "alerte" | string;
+  categorie: string;
+  message: string;
+  device_id: string | null;
+}
+
+export interface ResumeJour {
+  date: string;
+  terminaux: number;
+  positions: number;
+  alertes: number;
+  clients_ws: number;
+  zone: ZoneGeofence;
+}
+
 export interface WsMessagePosition {
   type: "position";
   id: number;
@@ -72,14 +94,24 @@ export interface WsMessageAlerte {
   lon: number;
 }
 
-export interface WsMessageGeofence extends ZoneGeofence {
+export interface WsMessageGeofence {
   type: "geofence";
+  zone: ZoneGeofence;
 }
 
-export type WsMessage = WsMessagePosition | WsMessageAlerte | WsMessageGeofence;
+export interface WsMessageJournal extends JournalEntry {
+  type: "journal";
+}
 
-const STORAGE_KEY_API = "tp2_api_url";
-const API_EVENT = "tp2-api-changed";
+export type WsMessage =
+  | WsMessagePosition
+  | WsMessageAlerte
+  | WsMessageGeofence
+  | WsMessageJournal;
+
+const STORAGE_KEY_API = "geotrack_api_url";
+const LEGACY_STORAGE_KEY_API = "tp2_api_url";
+const API_EVENT = "geotrack-api-changed";
 
 export function getDefaultApiUrl(): string {
   return (process.env.NEXT_PUBLIC_API_URL || "http://127.0.0.1:8000").replace(/\/+$/, "");
@@ -87,7 +119,9 @@ export function getDefaultApiUrl(): string {
 
 export function getApiUrl(): string {
   if (typeof window !== "undefined") {
-    const custom = window.localStorage.getItem(STORAGE_KEY_API);
+    const custom =
+      window.localStorage.getItem(STORAGE_KEY_API) ||
+      window.localStorage.getItem(LEGACY_STORAGE_KEY_API);
     if (custom && custom.trim()) {
       return custom.trim().replace(/\/+$/, "");
     }
@@ -102,6 +136,7 @@ export function setCustomApiUrl(url: string): string {
       window.localStorage.setItem(STORAGE_KEY_API, cleaned);
     } else {
       window.localStorage.removeItem(STORAGE_KEY_API);
+      window.localStorage.removeItem(LEGACY_STORAGE_KEY_API);
     }
     window.dispatchEvent(new Event(API_EVENT));
   }
@@ -132,4 +167,12 @@ export function getWsUrl(apiUrl?: string): string {
   const base = (apiUrl || getApiUrl()).replace(/\/+$/, "");
   const wsBase = base.replace(/^https:\/\//i, "wss://").replace(/^http:\/\//i, "ws://");
   return `${wsBase}/ws/suivi`;
+}
+
+export function formaterSurface(m2?: number): string {
+  if (!m2 || m2 <= 0) return "—";
+  if (m2 >= 10_000) {
+    return `${(m2 / 10_000).toFixed(2)} ha`;
+  }
+  return `${Math.round(m2).toLocaleString("fr-FR")} m²`;
 }

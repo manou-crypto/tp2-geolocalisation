@@ -1,10 +1,22 @@
 "use client";
 
+import {
+  Bell,
+  Crosshair,
+  Pentagon,
+  RefreshCw,
+  ShieldAlert,
+  ShieldCheck,
+  Smartphone,
+  X,
+} from "lucide-react";
 import dynamic from "next/dynamic";
+import Link from "next/link";
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
   type AlerteEvent,
   type DeviceSummary,
+  formaterSurface,
   type GeoJSONFeatureLineString,
   getWsUrl,
   useApiUrl,
@@ -15,48 +27,27 @@ import {
 const CarteSuivi = dynamic(() => import("@/components/CarteSuivi"), {
   ssr: false,
   loading: () => (
-    <div className="flex h-[540px] w-full items-center justify-center rounded-xl border border-slate-200 bg-slate-100 text-sm text-slate-500">
-      Chargement de la carte Leaflet...
+    <div className="flex h-[460px] lg:h-[580px] w-full items-center justify-center rounded-3xl border border-slate-200 bg-white text-sm text-slate-400">
+      Chargement de la carte...
     </div>
   ),
 });
 
-const SITES_INPHB: Record<string, ZoneGeofence> = {
-  centre: {
-    nom: "INP-HB Site Centre (Yamoussoukro)",
-    centre: [6.87919, -5.23036],
-    polygone: [
-      [6.876, -5.234],
-      [6.876, -5.2265],
-      [6.8825, -5.2265],
-      [6.8825, -5.234],
-    ],
-  },
-  nord: {
-    nom: "INP-HB Site Nord / ESA (Yamoussoukro)",
-    centre: [6.88845, -5.22427],
-    polygone: [
-      [6.8855, -5.228],
-      [6.8855, -5.2205],
-      [6.8915, -5.2205],
-      [6.8915, -5.228],
-    ],
-  },
-  sud: {
-    nom: "INP-HB Site Sud / ENSTP (Yamoussoukro)",
-    centre: [6.8665, -5.237],
-    polygone: [
-      [6.8635, -5.2405],
-      [6.8635, -5.2335],
-      [6.8695, -5.2335],
-      [6.8695, -5.2405],
-    ],
-  },
+const ZONE_INITIALE: ZoneGeofence = {
+  nom: "Périmètre principal",
+  type: "polygone",
+  centre: [6.87919, -5.23036],
+  polygone: [
+    [6.876, -5.234],
+    [6.876, -5.2265],
+    [6.8825, -5.2265],
+    [6.8825, -5.234],
+  ],
 };
 
 export default function SuiviPage() {
   const apiUrl = useApiUrl();
-  const [zone, setZone] = useState<ZoneGeofence>(SITES_INPHB.centre);
+  const [zone, setZone] = useState<ZoneGeofence>(ZONE_INITIALE);
   const [traces, setTraces] = useState<Record<string, [number, number][]>>({});
   const [terminaux, setTerminaux] = useState<Record<string, DeviceSummary>>({});
   const [selectedDevice, setSelectedDevice] = useState<string>("TOUS");
@@ -64,7 +55,6 @@ export default function SuiviPage() {
   const [derniereAlerte, setDerniereAlerte] = useState<AlerteEvent | null>(null);
   const [wsStatut, setWsStatut] = useState<"connexion" | "connecte" | "deconnecte">("connexion");
   const [erreurApi, setErreurApi] = useState<string | null>(null);
-  const [simulationEnCours, setSimulationEnCours] = useState(false);
   const [recenterTick, setRecenterTick] = useState(0);
 
   const wsRef = useRef<WebSocket | null>(null);
@@ -78,7 +68,7 @@ export default function SuiviPage() {
         const latlngs: [number, number][] = gj.geometry.coordinates.map(([lon, lat]) => [lat, lon]);
         setTraces((prev) => ({ ...prev, [deviceId]: latlngs }));
       } catch {
-        // Ignoré si le serveur est hors ligne
+        // Ignoré si hors ligne
       }
     },
     [apiUrl]
@@ -89,12 +79,9 @@ export default function SuiviPage() {
       const [rZone, rDev, rEvt] = await Promise.all([
         fetch(`${apiUrl}/api/geofence`),
         fetch(`${apiUrl}/api/devices`),
-        fetch(`${apiUrl}/api/evenements?limite=20`),
+        fetch(`${apiUrl}/api/evenements?limite=25`),
       ]);
-
-      if (!rZone.ok || !rDev.ok || !rEvt.ok) {
-        throw new Error(`HTTP ${rZone.status}/${rDev.status}/${rEvt.status}`);
-      }
+      if (!rZone.ok || !rDev.ok || !rEvt.ok) throw new Error();
 
       const z = (await rZone.json()) as ZoneGeofence;
       const d = (await rDev.json()) as { devices: DeviceSummary[] };
@@ -112,16 +99,7 @@ export default function SuiviPage() {
 
       await Promise.all(d.devices.map((dev) => chargerTraceTerminal(dev.device_id)));
     } catch {
-      const isHttpsVercelVersLocal =
-        typeof window !== "undefined" &&
-        window.location.protocol === "https:" &&
-        apiUrl.startsWith("http://127.0.0.1");
-
-      setErreurApi(
-        isHttpsVercelVersLocal
-          ? `Impossible de joindre ${apiUrl} depuis cette page HTTPS. Vérifiez que uvicorn est bien démarré (et relancé après la mise à jour CORS), acceptez la demande « Accès au réseau local » dans votre navigateur si elle s'affiche, ou utilisez un tunnel HTTPS (cloudflared) / http://localhost:3000.`
-          : `Impossible de charger les données depuis ${apiUrl}. Vérifiez que le backend FastAPI est démarré.`
-      );
+      setErreurApi("Serveur de suivi inaccessible. Vérifiez la connexion dans l'onglet Serveur.");
     }
   }, [apiUrl, chargerTraceTerminal]);
 
@@ -131,10 +109,10 @@ export default function SuiviPage() {
     }, 0);
 
     let timerReconnexion: number | null = null;
-    let fermeVolontairement = false;
+    let ferme = false;
 
     function connecterWs() {
-      if (fermeVolontairement) return;
+      if (ferme) return;
       setWsStatut("connexion");
       try {
         const ws = new WebSocket(getWsUrl(apiUrl));
@@ -177,20 +155,17 @@ export default function SuiviPage() {
               setDerniereAlerte(alerte);
               setAlertes((prev) => [alerte, ...prev].slice(0, 30));
             } else if (msg.type === "geofence") {
-              setZone({ nom: msg.nom, centre: msg.centre, polygone: msg.polygone });
+              setZone(msg.zone);
             }
           } catch {
             // Ignore trame invalide
           }
         };
 
-        ws.onerror = () => {
-          setWsStatut("deconnecte");
-        };
-
+        ws.onerror = () => setWsStatut("deconnecte");
         ws.onclose = () => {
           setWsStatut("deconnecte");
-          if (!fermeVolontairement) {
+          if (!ferme) {
             timerReconnexion = window.setTimeout(connecterWs, 4000);
           }
         };
@@ -203,293 +178,235 @@ export default function SuiviPage() {
 
     return () => {
       window.clearTimeout(timerInit);
-      fermeVolontairement = true;
+      ferme = true;
       if (timerReconnexion !== null) window.clearTimeout(timerReconnexion);
       if (wsRef.current) wsRef.current.close();
     };
   }, [apiUrl, chargerEtatInitial]);
 
-  // Repli HTTP automatique si le WebSocket est bloqué (ex. https:// -> ws:// local)
   useEffect(() => {
     if (wsStatut === "connecte") return;
     const interval = window.setInterval(() => {
       void chargerEtatInitial();
-    }, 2000);
-    return () => {
-      window.clearInterval(interval);
-    };
+    }, 2500);
+    return () => window.clearInterval(interval);
   }, [wsStatut, chargerEtatInitial]);
 
-  async function lancerSimulation() {
-    setSimulationEnCours(true);
-    setErreurApi(null);
-    const cible = selectedDevice !== "TOUS" ? selectedDevice : "SIM-INP-01";
-    try {
-      const resp = await fetch(`${apiUrl}/api/simuler/${encodeURIComponent(cible)}?delai_s=0.35`, {
-        method: "POST",
-      });
-      if (!resp.ok) {
-        setErreurApi(`Échec lors du lancement de la simulation (HTTP ${resp.status}).`);
-      } else {
-        await chargerEtatInitial();
-      }
-    } catch {
-      setErreurApi(`API Python injoignable (${apiUrl}).`);
-    } finally {
-      setSimulationEnCours(false);
-    }
-  }
-
-  async function changerSiteZone(siteCle: string) {
-    const cible = SITES_INPHB[siteCle];
-    if (!cible) return;
-    setZone(cible);
-    try {
-      const resp = await fetch(`${apiUrl}/api/geofence`, {
-        method: "PUT",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(cible),
-      });
-      if (resp.ok) {
-        await chargerEtatInitial();
-      }
-    } catch {
-      // Garde le changement visuel local si l'API est hors ligne
-    }
-  }
-
   const listeIds = Object.keys(terminaux);
-  const apiConnecteeViaHttp = wsStatut !== "connecte" && erreurApi === null;
-  const siteActif = zone.nom.includes("Site Nord")
-    ? "nord"
-    : zone.nom.includes("Site Sud")
-    ? "sud"
-    : zone.nom.includes("Site Centre")
-    ? "centre"
-    : "custom";
+  const enLigne = wsStatut === "connecte" || erreurApi === null;
 
   return (
-    <div className="mx-auto max-w-7xl px-4 py-6 space-y-4">
-      {derniereAlerte && (
-        <div
-          role="alert"
-          className={`flex flex-wrap items-center justify-between gap-3 rounded-xl border px-4 py-3 text-sm font-medium shadow-sm ${
-            derniereAlerte.evenement === "SORTIE"
-              ? "border-rose-300 bg-rose-50 text-rose-900"
-              : "border-emerald-300 bg-emerald-50 text-emerald-900"
-          }`}
-        >
-          <div className="flex items-center gap-2.5">
-            <span
-              className={`rounded-md px-2 py-0.5 text-xs font-bold text-white ${
-                derniereAlerte.evenement === "SORTIE" ? "bg-rose-600" : "bg-emerald-600"
-              }`}
-            >
-              {derniereAlerte.evenement}
-            </span>
-            <span>
-              Terminal <strong>{derniereAlerte.device_id}</strong> · {derniereAlerte.zone_nom} (
-              {new Date(derniereAlerte.ts).toLocaleTimeString("fr-FR")})
-            </span>
+    <div className="mx-auto max-w-7xl lg:px-6 lg:py-6 space-y-4">
+      {/* En-tête */}
+      <div className="bg-gradient-to-br from-blue-700 via-blue-600 to-indigo-600 px-5 pt-6 pb-8 text-white rounded-b-[28px] lg:rounded-3xl shadow-md shadow-blue-900/10">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <div className="flex items-center gap-2.5">
+              <h1 className="text-xl font-bold tracking-tight">Carte en direct</h1>
+              <span
+                className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-[11px] font-semibold border ${
+                  enLigne
+                    ? "bg-emerald-500/20 border-emerald-300/40 text-emerald-50"
+                    : "bg-rose-500/25 border-rose-300/40 text-rose-50"
+                }`}
+              >
+                <span
+                  className={`h-2 w-2 rounded-full ${
+                    enLigne ? "bg-emerald-300 animate-pulse" : "bg-rose-300"
+                  }`}
+                />
+                {wsStatut === "connecte" ? "En direct" : enLigne ? "Actif" : "Hors ligne"}
+              </span>
+            </div>
+            <p className="text-xs text-blue-100 mt-1">
+              {zone.nom}
+              {zone.surface_m2 ? ` · ${formaterSurface(zone.surface_m2)}` : ""}
+            </p>
           </div>
-          <button
-            type="button"
-            onClick={() => setDerniereAlerte(null)}
-            className="text-xs opacity-75 hover:opacity-100"
-          >
-            Masquer
-          </button>
-        </div>
-      )}
 
-      {erreurApi && (
-        <div className="rounded-xl border border-amber-300 bg-amber-50 px-4 py-3 text-sm text-amber-900">
-          {erreurApi}
-        </div>
-      )}
+          <div className="flex flex-wrap items-center gap-2">
+            <select
+              aria-label="Filtrer par terminal"
+              value={selectedDevice}
+              onChange={(e) => setSelectedDevice(e.target.value)}
+              className="rounded-xl bg-white/15 backdrop-blur-sm border border-white/25 px-3 py-2 text-xs font-medium text-white focus:outline-none [&>option]:text-slate-900"
+            >
+              <option value="TOUS">Tous ({listeIds.length})</option>
+              {listeIds.map((id) => (
+                <option key={id} value={id}>
+                  {id}
+                </option>
+              ))}
+            </select>
 
-      <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-200 bg-white px-4 py-3 shadow-sm">
-        <div className="flex flex-wrap items-center gap-3">
-          <h1 className="text-lg font-bold text-slate-900">Supervision en temps réel</h1>
-          <span
-            className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-xs font-semibold ${
-              wsStatut === "connecte"
-                ? "bg-emerald-50 text-emerald-700 border border-emerald-200"
-                : apiConnecteeViaHttp
-                ? "bg-sky-50 text-sky-700 border border-sky-200"
-                : wsStatut === "connexion"
-                ? "bg-amber-50 text-amber-700 border border-amber-200"
-                : "bg-rose-50 text-rose-700 border border-rose-200"
-            }`}
-          >
-            <span
-              className={`h-2 w-2 rounded-full ${
-                wsStatut === "connecte"
-                  ? "bg-emerald-500"
-                  : apiConnecteeViaHttp
-                  ? "bg-sky-500"
-                  : wsStatut === "connexion"
-                  ? "bg-amber-500"
-                  : "bg-rose-500"
-              }`}
-            />
-            {wsStatut === "connecte"
-              ? "WebSocket connecté"
-              : apiConnecteeViaHttp
-              ? "API connectée (synchro HTTP 2s)"
-              : wsStatut === "connexion"
-              ? "Connexion..."
-              : "API / WS hors ligne"}
-          </span>
-        </div>
+            <button
+              type="button"
+              onClick={() => setRecenterTick((n) => n + 1)}
+              className="inline-flex items-center gap-1.5 rounded-xl bg-white/15 border border-white/25 px-3 py-2 text-xs font-semibold text-white hover:bg-white/25 transition"
+            >
+              <Crosshair className="h-3.5 w-3.5" />
+              Recentrer
+            </button>
 
-        <div className="flex flex-wrap items-center gap-2">
-          <select
-            aria-label="Choisir le site INP-HB"
-            value={siteActif}
-            onChange={(e) => void changerSiteZone(e.target.value)}
-            className="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-sm text-slate-800"
-          >
-            <option value="centre">Zone : INP-HB Site Centre</option>
-            <option value="nord">Zone : INP-HB Site Nord (ESA)</option>
-            <option value="sud">Zone : INP-HB Site Sud (ENSTP)</option>
-            {siteActif === "custom" && <option value="custom">Zone personnalisée</option>}
-          </select>
+            <button
+              type="button"
+              onClick={() => void chargerEtatInitial()}
+              aria-label="Actualiser"
+              className="inline-flex items-center justify-center rounded-xl bg-white/15 border border-white/25 p-2 text-white hover:bg-white/25 transition"
+            >
+              <RefreshCw className="h-3.5 w-3.5" />
+            </button>
 
-          <select
-            aria-label="Filtrer par terminal"
-            value={selectedDevice}
-            onChange={(e) => setSelectedDevice(e.target.value)}
-            className="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-sm text-slate-800"
-          >
-            <option value="TOUS">Tous les terminaux ({listeIds.length})</option>
-            {listeIds.map((id) => (
-              <option key={id} value={id}>
-                {id}
-              </option>
-            ))}
-          </select>
-
-          <button
-            type="button"
-            onClick={() => setRecenterTick((n) => n + 1)}
-            className="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-sm font-medium text-slate-700 hover:bg-slate-50"
-          >
-            Recentrer
-          </button>
-
-          <button
-            type="button"
-            onClick={() => void chargerEtatInitial()}
-            className="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-sm font-medium text-slate-700 hover:bg-slate-50"
-          >
-            Recharger trace
-          </button>
-
-          <button
-            type="button"
-            disabled={simulationEnCours}
-            onClick={() => void lancerSimulation()}
-            className="rounded-lg bg-blue-600 px-3.5 py-1.5 text-sm font-semibold text-white hover:bg-blue-500 disabled:opacity-50"
-          >
-            {simulationEnCours ? "Simulation..." : "Simuler sortie / entrée"}
-          </button>
+            <Link
+              href="/zone"
+              className="inline-flex items-center gap-1.5 rounded-xl bg-orange-500 px-3.5 py-2 text-xs font-semibold text-white shadow-md shadow-orange-600/25 hover:bg-orange-400 transition"
+            >
+              <Pentagon className="h-3.5 w-3.5" />
+              Modifier la zone
+            </Link>
+          </div>
         </div>
       </div>
 
-      <div className="grid gap-4 lg:grid-cols-3">
-        <div className="lg:col-span-2">
-          <CarteSuivi
-            zone={zone}
-            traces={traces}
-            terminaux={terminaux}
-            selectedDevice={selectedDevice}
-            recenterTick={recenterTick}
-          />
-        </div>
+      <div className="px-4 lg:px-0 space-y-4">
+        {/* Bandeau d'alerte */}
+        {derniereAlerte && (
+          <div
+            role="alert"
+            className={`flex items-center justify-between gap-3 rounded-2xl px-4 py-3 text-sm font-medium text-white shadow-md ${
+              derniereAlerte.evenement === "SORTIE" ? "bg-rose-600" : "bg-emerald-600"
+            }`}
+          >
+            <div className="flex items-center gap-2.5">
+              <Bell className="h-4 w-4 shrink-0" />
+              <span>
+                <strong>{derniereAlerte.evenement}</strong> — {derniereAlerte.device_id} (
+                {derniereAlerte.zone_nom}) ·{" "}
+                {new Date(derniereAlerte.ts).toLocaleTimeString("fr-FR")}
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setDerniereAlerte(null)}
+              aria-label="Fermer l'alerte"
+              className="rounded-lg p-1 hover:bg-white/15"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          </div>
+        )}
 
-        <aside className="space-y-4">
-          <div className="rounded-xl border border-slate-200 bg-white p-4 shadow-sm">
-            <h2 className="text-sm font-semibold text-slate-900 mb-1">Zone surveillée</h2>
-            <p className="text-xs text-slate-600">{zone.nom}</p>
+        {erreurApi && (
+          <div className="rounded-2xl border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-900">
+            {erreurApi}
+          </div>
+        )}
+
+        <div className="grid gap-4 lg:grid-cols-3">
+          <div className="lg:col-span-2">
+            <CarteSuivi
+              zone={zone}
+              traces={traces}
+              terminaux={terminaux}
+              selectedDevice={selectedDevice}
+              recenterTick={recenterTick}
+            />
           </div>
 
-          <div className="rounded-xl border border-slate-200 bg-white p-4 shadow-sm">
-            <h2 className="text-sm font-semibold text-slate-900 mb-2">
-              Terminaux actifs ({listeIds.length})
-            </h2>
-            {listeIds.length === 0 ? (
-              <p className="text-xs text-slate-500">
-                Aucun terminal reçu aujourd&apos;hui. Ouvrez <code>/emetteur</code> sur votre
-                smartphone ou cliquez sur <strong>Simuler sortie / entrée</strong>.
-              </p>
-            ) : (
-              <ul className="space-y-2">
-                {listeIds.map((id) => {
-                  const dev = terminaux[id];
-                  return (
-                    <li
-                      key={id}
-                      className="rounded-lg border border-slate-200 bg-slate-50 p-2.5 text-xs space-y-1"
-                    >
-                      <div className="flex items-center justify-between">
-                        <span className="font-semibold text-slate-900">{id}</span>
-                        <span
-                          className={`rounded px-1.5 py-0.5 text-[11px] font-semibold ${
-                            dev.dedans === false
-                              ? "bg-rose-100 text-rose-700"
-                              : "bg-emerald-100 text-emerald-700"
-                          }`}
-                        >
-                          {dev.dedans === false ? "HORS ZONE" : "DANS ZONE"}
-                        </span>
-                      </div>
-                      <div className="font-mono text-[11px] text-slate-600">
-                        ({dev.lat.toFixed(5)}, {dev.lon.toFixed(5)}) ·{" "}
-                        {dev.speed !== null ? `${dev.speed.toFixed(1)} km/h` : "0 km/h"} · ±
-                        {dev.accuracy.toFixed(1)} m
-                      </div>
-                    </li>
-                  );
-                })}
-              </ul>
-            )}
-          </div>
-
-          <div className="rounded-xl border border-slate-200 bg-white p-4 shadow-sm">
-            <h2 className="text-sm font-semibold text-slate-900 mb-2">
-              Journal des alertes (hystérésis 2 pts)
-            </h2>
-            {alertes.length === 0 ? (
-              <p className="text-xs text-slate-500">Aucun franchissement d&apos;enceinte détecté.</p>
-            ) : (
-              <ul className="max-h-64 overflow-y-auto space-y-2 pr-1">
-                {alertes.map((a, i) => (
-                  <li
-                    key={`${a.device_id}-${a.ts}-${i}`}
-                    className="rounded-lg border border-slate-200 bg-slate-50 p-2 text-xs"
-                  >
-                    <div className="flex items-center justify-between">
-                      <span
-                        className={`font-bold ${
-                          a.evenement === "SORTIE" ? "text-rose-700" : "text-emerald-700"
+          <aside className="space-y-4">
+            <div className="rounded-3xl bg-white p-5 shadow-sm border border-slate-200/70">
+              <h2 className="text-sm font-bold text-slate-900 flex items-center gap-2 mb-3">
+                <Smartphone className="h-4 w-4 text-blue-600" />
+                Terminaux actifs ({listeIds.length})
+              </h2>
+              {listeIds.length === 0 ? (
+                <p className="text-xs text-slate-400">
+                  Aucun terminal actif pour le moment.
+                </p>
+              ) : (
+                <ul className="space-y-2.5">
+                  {listeIds.map((id) => {
+                    const dev = terminaux[id];
+                    const horsZone = dev.dedans === false;
+                    return (
+                      <li
+                        key={id}
+                        onClick={() => setSelectedDevice(selectedDevice === id ? "TOUS" : id)}
+                        className={`cursor-pointer rounded-2xl border p-3 text-xs transition ${
+                          selectedDevice === id
+                            ? "border-blue-500 bg-blue-50/50"
+                            : "border-slate-100 bg-slate-50 hover:border-slate-300"
                         }`}
                       >
-                        {a.evenement}
-                      </span>
-                      <span className="text-slate-500">
-                        {new Date(a.ts).toLocaleTimeString("fr-FR")}
-                      </span>
-                    </div>
-                    <div className="text-slate-700 mt-0.5">
-                      {a.device_id} · {a.zone_nom}
-                    </div>
-                  </li>
-                ))}
-              </ul>
-            )}
-          </div>
-        </aside>
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="font-bold text-slate-900">{id}</span>
+                          <span
+                            className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-semibold ${
+                              horsZone
+                                ? "bg-rose-100 text-rose-700"
+                                : "bg-emerald-100 text-emerald-700"
+                            }`}
+                          >
+                            {horsZone ? (
+                              <>
+                                <ShieldAlert className="h-3 w-3" /> Hors zone
+                              </>
+                            ) : (
+                              <>
+                                <ShieldCheck className="h-3 w-3" /> Dans zone
+                              </>
+                            )}
+                          </span>
+                        </div>
+                        <div className="mt-1.5 flex items-center justify-between text-[11px] text-slate-500">
+                          <span>
+                            {dev.speed !== null ? `${dev.speed.toFixed(1)} km/h` : "0 km/h"} · ±
+                            {Math.round(dev.accuracy)} m
+                          </span>
+                          <span>{new Date(dev.ts).toLocaleTimeString("fr-FR")}</span>
+                        </div>
+                      </li>
+                    );
+                  })}
+                </ul>
+              )}
+            </div>
+
+            <div className="rounded-3xl bg-white p-5 shadow-sm border border-slate-200/70">
+              <h2 className="text-sm font-bold text-slate-900 flex items-center gap-2 mb-3">
+                <Bell className="h-4 w-4 text-orange-500" />
+                Alertes récentes
+              </h2>
+              {alertes.length === 0 ? (
+                <p className="text-xs text-slate-400">Aucun franchissement enregistré.</p>
+              ) : (
+                <ul className="max-h-60 overflow-y-auto space-y-2 pr-1">
+                  {alertes.map((a, i) => (
+                    <li
+                      key={`${a.device_id}-${a.ts}-${i}`}
+                      className="rounded-2xl bg-slate-50 border border-slate-100 p-3 text-xs"
+                    >
+                      <div className="flex items-center justify-between">
+                        <span
+                          className={`font-bold ${
+                            a.evenement === "SORTIE" ? "text-rose-600" : "text-emerald-600"
+                          }`}
+                        >
+                          {a.evenement}
+                        </span>
+                        <span className="text-slate-400">
+                          {new Date(a.ts).toLocaleTimeString("fr-FR")}
+                        </span>
+                      </div>
+                      <div className="mt-0.5 text-slate-700 font-medium">{a.device_id}</div>
+                      <div className="text-[11px] text-slate-400">{a.zone_nom}</div>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
+          </aside>
+        </div>
       </div>
     </div>
   );

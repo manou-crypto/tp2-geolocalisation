@@ -1,5 +1,16 @@
 "use client";
 
+import {
+  AlertCircle,
+  CheckCircle2,
+  Compass,
+  Gauge,
+  MapPin,
+  Radio,
+  ShieldAlert,
+  ShieldCheck,
+  Square,
+} from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { useApiUrl } from "@/lib/api";
 
@@ -13,21 +24,22 @@ interface DernierePosition {
   evenement?: string | null;
 }
 
-const MESSAGES_ERREUR_GEO: Record<number, string> = {
-  1: "Code 1 – Autorisation refusée par l'utilisateur (autorisez la localisation et utilisez HTTPS).",
-  2: "Code 2 – Position indisponible (signal GNSS/Wi-Fi indisponible).",
-  3: "Code 3 – Délai dépassé lors de la recherche de position.",
+const MESSAGES_ERREUR_GPS: Record<number, string> = {
+  1: "Autorisation de localisation refusée. Activez le GPS dans les paramètres du navigateur.",
+  2: "Signal GPS indisponible. Placez-vous à l'extérieur ou près d'une fenêtre.",
+  3: "Délai d'acquisition dépassé. Nouvelle tentative en cours.",
 };
 
 export default function EmetteurPage() {
   const apiUrl = useApiUrl();
-  const [deviceId, setDeviceId] = useState("SMARTPHONE-01");
+  const [deviceId, setDeviceId] = useState("Mon-Appareil");
   const [actif, setActif] = useState(false);
   const [nbEnvoyees, setNbEnvoyees] = useState(0);
-  const [nbRejetees, setNbRejetees] = useState(0);
+  const [nbIgnorees, setNbIgnorees] = useState(0);
+  const [dernierePrecision, setDernierePrecision] = useState<number | null>(null);
   const [dernierePos, setDernierePos] = useState<DernierePosition | null>(null);
   const [erreur, setErreur] = useState<string | null>(null);
-  const [info, setInfo] = useState<string | null>(null);
+  const [alerteZone, setAlerteZone] = useState<string | null>(null);
 
   const watchIdRef = useRef<number | null>(null);
 
@@ -45,8 +57,10 @@ export default function EmetteurPage() {
     accuracy: number,
     speedMs: number | null
   ) {
-    const idPropre = deviceId.trim() || "SMARTPHONE-01";
-    const speedKmh = speedMs !== null && !Number.isNaN(speedMs) ? Number((speedMs * 3.6).toFixed(2)) : null;
+    setDernierePrecision(accuracy);
+    const idPropre = deviceId.trim() || "Mon-Appareil";
+    const speedKmh =
+      speedMs !== null && !Number.isNaN(speedMs) ? Number((speedMs * 3.6).toFixed(1)) : null;
     const ts = new Date().toISOString();
 
     try {
@@ -65,11 +79,11 @@ export default function EmetteurPage() {
 
       const data = await resp.json().catch(() => ({}));
       if (!resp.ok) {
-        setNbRejetees((n) => n + 1);
+        setNbIgnorees((n) => n + 1);
         setErreur(
-          data.detail
-            ? `Serveur (${resp.status}) : ${data.detail}`
-            : `Rejet serveur HTTP ${resp.status}`
+          accuracy > 50
+            ? `Signal GPS trop imprécis (±${Math.round(accuracy)} m). En attente d'un meilleur signal.`
+            : data.detail || "La position n'a pas pu être enregistrée."
         );
         return;
       }
@@ -87,19 +101,23 @@ export default function EmetteurPage() {
       });
 
       if (data.evenement) {
-        setInfo(`Alerte géorepérage déclenchée : ${data.evenement}`);
+        setAlerteZone(
+          data.evenement === "SORTIE"
+            ? "Sortie du périmètre détectée"
+            : "Entrée dans le périmètre détectée"
+        );
       }
     } catch {
-      setErreur(`Impossible de joindre l'API Python (${apiUrl}).`);
+      setErreur("Serveur de suivi inaccessible. Vérifiez l'adresse dans Connexion.");
     }
   }
 
   function demarrer() {
     setErreur(null);
-    setInfo(null);
+    setAlerteZone(null);
 
     if (typeof navigator === "undefined" || !navigator.geolocation) {
-      setErreur("L'API Geolocation n'est pas prise en charge par ce navigateur.");
+      setErreur("La géolocalisation n'est pas prise en charge sur cet appareil.");
       return;
     }
 
@@ -107,14 +125,13 @@ export default function EmetteurPage() {
       navigator.geolocation.clearWatch(watchIdRef.current);
     }
 
-    const idSuivi = navigator.geolocation.watchPosition(
+    watchIdRef.current = navigator.geolocation.watchPosition(
       (pos) => {
         const { latitude, longitude, accuracy, speed } = pos.coords;
         void transmettrePosition(latitude, longitude, accuracy, speed);
       },
       (err) => {
-        const msg = MESSAGES_ERREUR_GEO[err.code] || `Erreur Geolocation (${err.code}) : ${err.message}`;
-        setErreur(msg);
+        setErreur(MESSAGES_ERREUR_GPS[err.code] || "Impossible d'obtenir votre position.");
       },
       {
         enableHighAccuracy: true,
@@ -123,9 +140,7 @@ export default function EmetteurPage() {
       }
     );
 
-    watchIdRef.current = idSuivi;
     setActif(true);
-    setInfo("Suivi GPS actif (watchPosition avec enableHighAccuracy: true).");
   }
 
   function arreter() {
@@ -134,150 +149,161 @@ export default function EmetteurPage() {
       watchIdRef.current = null;
     }
     setActif(false);
-    setInfo("Émission arrêtée.");
-  }
-
-  async function centrerZoneSurMoi() {
-    if (!dernierePos) {
-      setErreur("Acquérez d'abord une position GPS avant de centrer la zone.");
-      return;
-    }
-    const { lat, lon } = dernierePos;
-    const dLat = 0.0025;
-    const dLon = 0.0025;
-    try {
-      const resp = await fetch(`${apiUrl}/api/geofence`, {
-        method: "PUT",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          nom: "Zone personnalisée (autour du terminal)",
-          centre: [lat, lon],
-          polygone: [
-            [lat - dLat, lon - dLon],
-            [lat - dLat, lon + dLon],
-            [lat + dLat, lon + dLon],
-            [lat + dLat, lon - dLon],
-          ],
-        }),
-      });
-      if (resp.ok) {
-        setErreur(null);
-        setInfo("Enceinte de géorepérage centrée autour de votre position actuelle (±275 m).");
-      }
-    } catch {
-      setErreur("Impossible de mettre à jour la zone sur le serveur.");
-    }
   }
 
   return (
-    <div className="mx-auto max-w-2xl px-4 py-8 space-y-6">
-      <div className="rounded-2xl border border-slate-200 bg-white p-6 shadow-sm space-y-5">
-        <div>
-          <h1 className="text-xl font-bold text-slate-900">Émetteur GPS mobile</h1>
-          <p className="text-sm text-slate-600 mt-1">
-            Collecte continue via <code>watchPosition</code> et envoi HTTP POST vers{" "}
-            <code className="text-xs bg-slate-100 px-1.5 py-0.5 rounded">{apiUrl}/api/positions</code>.
-            Les positions dont la précision dépasse 50 m sont rejetées par le serveur Python.
-          </p>
-        </div>
-
-        <div className="space-y-2">
-          <label htmlFor="device-id" className="block text-sm font-medium text-slate-700">
-            Identifiant du terminal
-          </label>
-          <input
-            id="device-id"
-            type="text"
-            value={deviceId}
-            disabled={actif}
-            onChange={(e) => setDeviceId(e.target.value)}
-            placeholder="Ex. SMARTPHONE-01"
-            className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm font-mono focus:border-blue-500 focus:outline-none disabled:bg-slate-100"
-          />
-        </div>
-
-        <div className="flex flex-wrap gap-3">
-          <button
-            type="button"
-            onClick={demarrer}
-            disabled={actif}
-            className="rounded-lg bg-emerald-600 px-5 py-2.5 text-sm font-semibold text-white hover:bg-emerald-500 disabled:opacity-50"
+    <div className="mx-auto max-w-xl lg:py-8 lg:px-4">
+      {/* Bandeau bleu */}
+      <div className="bg-gradient-to-br from-blue-700 via-blue-600 to-indigo-600 px-5 pt-7 pb-14 text-white rounded-b-[32px] lg:rounded-3xl shadow-lg shadow-blue-900/10">
+        <div className="flex items-center justify-between">
+          <div>
+            <h1 className="text-xl font-bold tracking-tight">Émetteur GPS</h1>
+            <p className="text-xs text-blue-100 mt-1">
+              Partagez votre position en continu avec la carte de supervision.
+            </p>
+          </div>
+          <span
+            className={`inline-flex items-center gap-2 rounded-full px-3 py-1.5 text-xs font-semibold border ${
+              actif
+                ? "bg-emerald-500/25 border-emerald-300/40 text-emerald-50"
+                : "bg-white/15 border-white/20 text-blue-50"
+            }`}
           >
-            Démarrer
-          </button>
-          <button
-            type="button"
-            onClick={arreter}
-            disabled={!actif}
-            className="rounded-lg bg-rose-600 px-5 py-2.5 text-sm font-semibold text-white hover:bg-rose-500 disabled:opacity-50"
-          >
-            Arrêter
-          </button>
-          {dernierePos && (
+            <span
+              className={`h-2 w-2 rounded-full ${
+                actif ? "bg-emerald-300 animate-pulse" : "bg-blue-200"
+              }`}
+            />
+            {actif ? "Actif" : "En veille"}
+          </span>
+        </div>
+      </div>
+
+      {/* Carte principale */}
+      <div className="px-4 lg:px-0 -mt-8 space-y-4">
+        <div className="rounded-3xl bg-white p-5 sm:p-6 shadow-sm border border-slate-200/70 space-y-5">
+          <div>
+            <label
+              htmlFor="device-id"
+              className="block text-xs font-semibold uppercase tracking-wider text-slate-500 mb-2"
+            >
+              Nom du terminal
+            </label>
+            <input
+              id="device-id"
+              type="text"
+              value={deviceId}
+              disabled={actif}
+              onChange={(e) => setDeviceId(e.target.value)}
+              placeholder="Ex. Véhicule 01 ou Prénom"
+              className="w-full rounded-2xl border border-slate-200 bg-slate-50 px-4 py-3 text-sm font-medium text-slate-900 focus:border-blue-500 focus:bg-white focus:outline-none disabled:opacity-60 transition"
+            />
+          </div>
+
+          {!actif ? (
             <button
               type="button"
-              onClick={centrerZoneSurMoi}
-              className="rounded-lg border border-slate-300 bg-white px-4 py-2.5 text-sm font-medium text-slate-700 hover:bg-slate-50"
+              onClick={demarrer}
+              className="w-full flex items-center justify-center gap-2.5 rounded-2xl bg-orange-500 py-3.5 text-sm font-bold text-white shadow-lg shadow-orange-500/25 hover:bg-orange-400 active:scale-[0.99] transition"
             >
-              Centrer la zone sur ma position
+              <Radio className="h-5 w-5" />
+              Démarrer le partage
             </button>
+          ) : (
+            <button
+              type="button"
+              onClick={arreter}
+              className="w-full flex items-center justify-center gap-2.5 rounded-2xl bg-rose-600 py-3.5 text-sm font-bold text-white shadow-lg shadow-rose-600/25 hover:bg-rose-500 active:scale-[0.99] transition"
+            >
+              <Square className="h-4 w-4 fill-current" />
+              Arrêter le partage
+            </button>
+          )}
+
+          {alerteZone && (
+            <div className="flex items-center gap-2.5 rounded-2xl bg-blue-50 border border-blue-200 px-4 py-3 text-sm font-medium text-blue-800">
+              <CheckCircle2 className="h-5 w-5 shrink-0 text-blue-600" />
+              <span>{alerteZone}</span>
+            </div>
+          )}
+
+          {erreur && (
+            <div className="flex items-start gap-2.5 rounded-2xl bg-amber-50 border border-amber-200 px-4 py-3 text-sm text-amber-900">
+              <AlertCircle className="h-5 w-5 shrink-0 text-amber-600 mt-0.5" />
+              <span>{erreur}</span>
+            </div>
           )}
         </div>
 
-        {info && (
-          <div className="rounded-xl border border-blue-200 bg-blue-50 px-4 py-3 text-sm text-blue-800">
-            {info}
+        {/* Compteurs */}
+        <div className="grid grid-cols-3 gap-3">
+          <div className="rounded-3xl bg-white p-4 shadow-sm border border-slate-200/70 text-center">
+            <div className="text-[11px] font-medium text-slate-400">Envoyées</div>
+            <div className="mt-1 text-2xl font-bold text-slate-900">{nbEnvoyees}</div>
           </div>
-        )}
-
-        {erreur && (
-          <div className="rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-800">
-            {erreur}
+          <div className="rounded-3xl bg-white p-4 shadow-sm border border-slate-200/70 text-center">
+            <div className="text-[11px] font-medium text-slate-400">Ignorées</div>
+            <div className="mt-1 text-2xl font-bold text-amber-600">{nbIgnorees}</div>
           </div>
-        )}
-
-        <div className="grid grid-cols-2 gap-4 pt-2 sm:grid-cols-3">
-          <div className="rounded-xl border border-slate-200 bg-slate-50 p-3">
-            <div className="text-xs text-slate-500">Positions transmises</div>
-            <div className="text-2xl font-bold text-slate-900">{nbEnvoyees}</div>
-          </div>
-          <div className="rounded-xl border border-slate-200 bg-slate-50 p-3">
-            <div className="text-xs text-slate-500">Rejetées (&gt; 50 m / err.)</div>
-            <div className="text-2xl font-bold text-amber-600">{nbRejetees}</div>
-          </div>
-          <div className="rounded-xl border border-slate-200 bg-slate-50 p-3 col-span-2 sm:col-span-1">
-            <div className="text-xs text-slate-500">Précision actuelle</div>
-            <div className="text-2xl font-bold text-slate-900">
-              {dernierePos ? `${dernierePos.accuracy.toFixed(1)} m` : "—"}
+          <div className="rounded-3xl bg-white p-4 shadow-sm border border-slate-200/70 text-center">
+            <div className="text-[11px] font-medium text-slate-400">Précision</div>
+            <div className="mt-1 text-2xl font-bold text-blue-600">
+              {dernierePrecision !== null ? `±${Math.round(dernierePrecision)}m` : "—"}
             </div>
           </div>
         </div>
 
-        <div className="rounded-xl border border-slate-200 bg-slate-50 p-4 text-sm space-y-1.5">
-          <div className="font-semibold text-slate-800">Dernière position acceptée</div>
+        {/* Position courante */}
+        <div className="rounded-3xl bg-white p-5 shadow-sm border border-slate-200/70 space-y-4">
+          <div className="flex items-center justify-between">
+            <h2 className="text-sm font-bold text-slate-900 flex items-center gap-2">
+              <MapPin className="h-4 w-4 text-blue-600" />
+              Position actuelle
+            </h2>
+            {dernierePos && (
+              <span
+                className={`inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-xs font-semibold ${
+                  dernierePos.dedans === false
+                    ? "bg-rose-50 text-rose-700"
+                    : "bg-emerald-50 text-emerald-700"
+                }`}
+              >
+                {dernierePos.dedans === false ? (
+                  <>
+                    <ShieldAlert className="h-3.5 w-3.5" /> Hors zone
+                  </>
+                ) : (
+                  <>
+                    <ShieldCheck className="h-3.5 w-3.5" /> Dans la zone
+                  </>
+                )}
+              </span>
+            )}
+          </div>
+
           {dernierePos ? (
-            <div className="grid gap-1 font-mono text-xs text-slate-700">
-              <div>Latitude : {dernierePos.lat.toFixed(6)}°</div>
-              <div>Longitude : {dernierePos.lon.toFixed(6)}°</div>
-              <div>
-                Vitesse : {dernierePos.speed !== null ? `${dernierePos.speed.toFixed(1)} km/h` : "Non fournie"}
+            <div className="grid grid-cols-2 gap-3 text-sm">
+              <div className="rounded-2xl bg-slate-50 p-3">
+                <div className="text-[11px] text-slate-400 flex items-center gap-1">
+                  <Compass className="h-3.5 w-3.5" /> Coordonnées
+                </div>
+                <div className="mt-1 font-mono text-xs font-semibold text-slate-800">
+                  {dernierePos.lat.toFixed(5)}, {dernierePos.lon.toFixed(5)}
+                </div>
               </div>
-              <div>Horodatage UTC : {dernierePos.ts}</div>
-              <div>
-                État zone :{" "}
-                <span
-                  className={
-                    dernierePos.dedans
-                      ? "font-semibold text-emerald-700"
-                      : "font-semibold text-rose-700"
-                  }
-                >
-                  {dernierePos.dedans ? "Dans l'enceinte" : "Hors enceinte"}
-                </span>
+              <div className="rounded-2xl bg-slate-50 p-3">
+                <div className="text-[11px] text-slate-400 flex items-center gap-1">
+                  <Gauge className="h-3.5 w-3.5" /> Vitesse
+                </div>
+                <div className="mt-1 text-sm font-bold text-slate-800">
+                  {dernierePos.speed !== null ? `${dernierePos.speed.toFixed(1)} km/h` : "0 km/h"}
+                </div>
               </div>
             </div>
           ) : (
-            <p className="text-xs text-slate-500">Aucune position envoyée pour le moment.</p>
+            <p className="text-xs text-slate-400">
+              Appuyez sur « Démarrer le partage » pour transmettre votre position.
+            </p>
           )}
         </div>
       </div>

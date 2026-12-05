@@ -1,50 +1,60 @@
-"""API FastAPI de suivi GPS temps réel et géorepérage (TP 2).
+"""API FastAPI de suivi GPS temps réel et géorepérage.
 
-Implémente :
-- Validation Pydantic et stockage SQLite (`position`, `geofence_state`, `geofence_event`)
-- Filtrage des positions dont la précision dépasse 50 m
-- Export GeoJSON (LineString) de la trace journalière d'un terminal
-- Géorepérage par lancer de rayon avec confirmation sur 2 positions consécutives
-- Diffusion temps réel par WebSocket (`/ws/suivi`)
+Endpoints principaux :
+- POST /api/positions              : réception, validation, stockage et géorepérage
+- GET  /api/positions/{device_id}  : trace journalière GeoJSON (LineString)
+- GET  /api/devices                : terminaux actifs du jour
+- GET  /api/resume                 : statistiques de la journée
+- GET/PUT /api/geofence            : lecture et édition libre (polygone ou cercle)
+- GET  /api/evenements             : alertes ENTREE / SORTIE confirmées
+- GET/DELETE /api/journal          : journal d'activité temps réel
+- WS   /ws/suivi                   : diffusion temps réel (positions, alertes, zone, journal)
 """
 
 from __future__ import annotations
 
-import asyncio
 from datetime import datetime, timezone
 import inspect
 import os
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
 from database import BasePositions, DB_PATH_DEFAUT
-from geofence import ZONE_PAR_DEFAUT, dans_polygone
+from geofence import (
+    ZONE_PAR_DEFAUT,
+    centre_polygone,
+    cercle_vers_polygone,
+    dans_zone,
+    surface_polygone_m2,
+)
 
 
 SEUIL_PRECISION_MAX_M = 50.0
 
 
 class Position(BaseModel):
-    """Modèle Pydantic d'une mesure de position transmise par un terminal."""
+    """Mesure de position transmise par un terminal."""
 
-    device_id: str = Field(..., min_length=1, max_length=64, description="Identifiant du terminal")
-    ts: datetime = Field(..., description="Horodatage ISO 8601 (UTC)")
-    lat: float = Field(..., ge=-90.0, le=90.0, description="Latitude WGS84 en degrés décimaux")
-    lon: float = Field(..., ge=-180.0, le=180.0, description="Longitude WGS84 en degrés décimaux")
-    accuracy: float = Field(..., gt=0.0, description="Précision estimée en mètres (> 0)")
-    speed: float | None = Field(default=None, ge=0.0, description="Vitesse sol en km/h")
+    device_id: str = Field(..., min_length=1, max_length=64)
+    ts: datetime
+    lat: float = Field(..., ge=-90.0, le=90.0)
+    lon: float = Field(..., ge=-180.0, le=180.0)
+    accuracy: float = Field(..., gt=0.0)
+    speed: float | None = Field(default=None, ge=0.0)
 
 
 class ZonePayload(BaseModel):
-    """Permet d'ajuster l'enceinte polygonale (ex. centrer autour du site de test)."""
+    """Définition d'une zone libre : polygone (au moins 3 sommets) ou cercle (centre + rayon)."""
 
     nom: str = Field(..., min_length=1, max_length=120)
-    centre: list[float] = Field(..., min_length=2, max_length=2)
-    polygone: list[list[float]] = Field(..., min_length=3)
+    type: Literal["polygone", "cercle"] = "polygone"
+    centre: list[float] | None = Field(default=None, min_length=2, max_length=2)
+    polygone: list[list[float]] | None = None
+    rayon_m: float | None = Field(default=None, gt=5.0, le=50_000.0)
 
 
 class GestionnaireWebSocket:
@@ -71,27 +81,30 @@ class GestionnaireWebSocket:
 
 
 def _normaliser_ts_utc(ts: datetime) -> str:
-    """Convertit un datetime en chaîne ISO 8601 UTC terminée par 'Z'."""
     ts_utc = ts.replace(tzinfo=timezone.utc) if ts.tzinfo is None else ts.astimezone(timezone.utc)
     if ts_utc.microsecond:
         return ts_utc.strftime("%Y-%m-%dT%H:%M:%S.%fZ")
     return ts_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def _enrichir_zone(zone: dict[str, Any]) -> dict[str, Any]:
+    """Ajoute la surface estimée en m² pour affichage dans l'éditeur."""
+    if zone.get("type") == "cercle" and zone.get("rayon_m"):
+        surface = 3.141592653589793 * (float(zone["rayon_m"]) ** 2)
+    else:
+        surface = surface_polygone_m2(zone.get("polygone") or [])
+    return {**zone, "surface_m2": round(surface, 1)}
+
+
 def create_app(db_path: str | Path | None = None) -> FastAPI:
-    """Construit l'application FastAPI avec une base SQLite configurable."""
     chemin_db = Path(db_path or os.getenv("TP2_DB_PATH") or DB_PATH_DEFAUT)
     db = BasePositions(chemin_db)
     ws_manager = GestionnaireWebSocket()
 
     application = FastAPI(
-        title="API Suivi GPS Temps Réel & Géorepérage (TP 2)",
-        description=(
-            "Backend Python FastAPI du TP 2 : réception de positions GNSS, "
-            "validation Pydantic, stockage SQLite, export GeoJSON, diffusion WebSocket "
-            "et géorepérage polygonal avec hystérésis."
-        ),
-        version="1.0.0",
+        title="GeoTrack API",
+        description="Service de suivi GPS temps réel et de contrôle de périmètre.",
+        version="2.0.0",
     )
 
     origins_env = os.getenv("CORS_ORIGINS", "*").strip()
@@ -108,8 +121,32 @@ def create_app(db_path: str | Path | None = None) -> FastAPI:
 
     application.add_middleware(CORSMiddleware, **cors_kwargs)
 
-    async def _enregistrer_et_diffuser(p: Position) -> dict[str, Any]:
+    async def _log(niveau: str, categorie: str, message: str, device_id: str | None = None) -> None:
+        entree = db.ajouter_journal(niveau, categorie, message, device_id)
+        await ws_manager.diffuser({"type": "journal", **entree})
+
+    @application.get("/api/health", tags=["Système"])
+    async def health() -> dict[str, Any]:
+        return {"statut": "ok", "clients_ws": len(ws_manager.clients)}
+
+    @application.get("/api/resume", tags=["Supervision"])
+    async def resume() -> dict[str, Any]:
+        return {
+            **db.resume_du_jour(),
+            "clients_ws": len(ws_manager.clients),
+            "zone": _enrichir_zone(db.obtenir_zone()),
+        }
+
+    @application.post("/api/positions", tags=["Positions"])
+    async def recevoir_position(p: Position) -> dict[str, Any]:
+        device_id = p.device_id.strip()
         if p.accuracy > SEUIL_PRECISION_MAX_M:
+            await _log(
+                "warn",
+                "position",
+                f"Position rejetée (précision {p.accuracy:.1f} m > {SEUIL_PRECISION_MAX_M:.0f} m)",
+                device_id,
+            )
             raise HTTPException(
                 status_code=422,
                 detail=(
@@ -120,7 +157,7 @@ def create_app(db_path: str | Path | None = None) -> FastAPI:
 
         ts_iso = _normaliser_ts_utc(p.ts)
         pos_id = db.inserer_position(
-            device_id=p.device_id.strip(),
+            device_id=device_id,
             ts_iso=ts_iso,
             lat=p.lat,
             lon=p.lon,
@@ -129,9 +166,9 @@ def create_app(db_path: str | Path | None = None) -> FastAPI:
         )
 
         zone = db.obtenir_zone()
-        dedans_mesure = dans_polygone(p.lat, p.lon, zone["polygone"])
+        dedans_mesure = dans_zone(p.lat, p.lon, zone)
         etat_confirme, evenement = db.appliquer_georeperage(
-            device_id=p.device_id.strip(),
+            device_id=device_id,
             ts_iso=ts_iso,
             lat=p.lat,
             lon=p.lon,
@@ -139,10 +176,18 @@ def create_app(db_path: str | Path | None = None) -> FastAPI:
             zone_nom=zone["nom"],
         )
 
+        vitesse_txt = f"{p.speed:.1f} km/h" if p.speed is not None else "0 km/h"
+        await _log(
+            "info",
+            "position",
+            f"Position enregistrée ({p.lat:.5f}, {p.lon:.5f}) · ±{p.accuracy:.1f} m · {vitesse_txt}",
+            device_id,
+        )
+
         message_position = {
             "type": "position",
             "id": pos_id,
-            "device_id": p.device_id.strip(),
+            "device_id": device_id,
             "ts": ts_iso,
             "lat": p.lat,
             "lon": p.lon,
@@ -153,18 +198,24 @@ def create_app(db_path: str | Path | None = None) -> FastAPI:
         }
         await ws_manager.diffuser(message_position)
 
-        alerte_payload: dict[str, Any] | None = None
         if evenement is not None:
-            alerte_payload = {
-                "type": "alerte",
-                "evenement": evenement,
-                "device_id": p.device_id.strip(),
-                "zone_nom": zone["nom"],
-                "ts": ts_iso,
-                "lat": p.lat,
-                "lon": p.lon,
-            }
-            await ws_manager.diffuser(alerte_payload)
+            await _log(
+                "alerte",
+                "geofence",
+                f"Alerte {evenement} confirmée sur « {zone['nom']} »",
+                device_id,
+            )
+            await ws_manager.diffuser(
+                {
+                    "type": "alerte",
+                    "evenement": evenement,
+                    "device_id": device_id,
+                    "zone_nom": zone["nom"],
+                    "ts": ts_iso,
+                    "lat": p.lat,
+                    "lon": p.lon,
+                }
+            )
 
         return {
             "statut": "ok",
@@ -175,25 +226,11 @@ def create_app(db_path: str | Path | None = None) -> FastAPI:
             "evenement": evenement,
         }
 
-    @application.get("/api/health", tags=["Système"])
-    async def health() -> dict[str, Any]:
-        return {"statut": "ok", "clients_ws": len(ws_manager.clients)}
-
-    @application.post("/api/positions", tags=["Positions"])
-    async def recevoir_position(p: Position) -> dict[str, Any]:
-        """Valide, stocke une position (si précision <= 50 m) et applique le géorepérage."""
-        return await _enregistrer_et_diffuser(p)
-
     @application.get("/api/positions/{device_id}", tags=["Positions"])
     async def trace_du_jour(
         device_id: str,
-        date: str | None = Query(
-            default=None,
-            pattern=r"^\d{4}-\d{2}-\d{2}$",
-            description="Date UTC au format AAAA-MM-JJ (défaut : aujourd'hui).",
-        ),
+        date: str | None = Query(default=None, pattern=r"^\d{4}-\d{2}-\d{2}$"),
     ) -> dict[str, Any]:
-        """Renvoie les positions de la journée d'un terminal au format GeoJSON (LineString)."""
         jour = date or datetime.now(timezone.utc).strftime("%Y-%m-%d")
         lignes = db.positions_du_jour(device_id, jour)
         coordonnees = [[ligne["lon"], ligne["lat"]] for ligne in lignes]
@@ -217,84 +254,88 @@ def create_app(db_path: str | Path | None = None) -> FastAPI:
     async def lister_terminaux(
         date: str | None = Query(default=None, pattern=r"^\d{4}-\d{2}-\d{2}$"),
     ) -> dict[str, Any]:
-        """Liste les terminaux actifs de la journée avec leur dernière position."""
         return {"devices": db.lister_terminaux_du_jour(date)}
 
     @application.get("/api/geofence", tags=["Géorepérage"])
     async def obtenir_geofence() -> dict[str, Any]:
-        """Retourne le polygone de l'enceinte configurée côté serveur."""
-        return db.obtenir_zone()
+        return _enrichir_zone(db.obtenir_zone())
 
     @application.put("/api/geofence", tags=["Géorepérage"])
     async def mettre_a_jour_geofence(payload: ZonePayload) -> dict[str, Any]:
-        """Met à jour le polygone de géorepérage et notifie les superviseurs."""
-        zone = db.definir_zone(payload.nom, payload.centre, payload.polygone)
-        await ws_manager.diffuser({"type": "geofence", **zone})
+        nom = payload.nom.strip()
+        if payload.type == "cercle":
+            if not payload.centre or payload.rayon_m is None:
+                raise HTTPException(
+                    status_code=422,
+                    detail="Une zone circulaire requiert un centre [lat, lon] et un rayon en mètres.",
+                )
+            centre = [round(payload.centre[0], 7), round(payload.centre[1], 7)]
+            polygone = cercle_vers_polygone(centre, payload.rayon_m)
+            rayon_m = round(float(payload.rayon_m), 1)
+        else:
+            if not payload.polygone or len(payload.polygone) < 3:
+                raise HTTPException(
+                    status_code=422,
+                    detail="Un polygone doit comporter au moins 3 sommets.",
+                )
+            for pt in payload.polygone:
+                if len(pt) != 2 or not (-90 <= pt[0] <= 90) or not (-180 <= pt[1] <= 180):
+                    raise HTTPException(status_code=422, detail="Coordonnées de sommet invalides.")
+            polygone = [[round(pt[0], 7), round(pt[1], 7)] for pt in payload.polygone]
+            centre = payload.centre if payload.centre else centre_polygone(polygone)
+            rayon_m = None
+
+        zone = _enrichir_zone(db.definir_zone(nom, payload.type, centre, polygone, rayon_m))
+        detail_forme = (
+            f"cercle r={rayon_m:.0f} m"
+            if payload.type == "cercle" and rayon_m
+            else f"polygone ({len(polygone)} sommets)"
+        )
+        await _log("info", "zone", f"Périmètre mis à jour : « {nom} » ({detail_forme})")
+        await ws_manager.diffuser({"type": "geofence", "zone": zone})
         return zone
 
     @application.post("/api/geofence/reinitialiser", tags=["Géorepérage"])
     async def reinitialiser_geofence() -> dict[str, Any]:
-        """Restaure le polygone par défaut (INP-HB Site Centre, Yamoussoukro)."""
-        zone = db.definir_zone(
-            ZONE_PAR_DEFAUT["nom"],
-            ZONE_PAR_DEFAUT["centre"],
-            ZONE_PAR_DEFAUT["polygone"],
+        zone = _enrichir_zone(
+            db.definir_zone(
+                ZONE_PAR_DEFAUT["nom"],
+                ZONE_PAR_DEFAUT["type"],
+                ZONE_PAR_DEFAUT["centre"],
+                ZONE_PAR_DEFAUT["polygone"],
+                ZONE_PAR_DEFAUT["rayon_m"],
+            )
         )
-        await ws_manager.diffuser({"type": "geofence", **zone})
+        await _log("info", "zone", f"Périmètre réinitialisé : « {zone['nom']} »")
+        await ws_manager.diffuser({"type": "geofence", "zone": zone})
         return zone
 
     @application.get("/api/evenements", tags=["Géorepérage"])
     async def lister_evenements(limite: int = Query(default=30, ge=1, le=200)) -> dict[str, Any]:
-        """Renvoie les derniers événements ENTREE / SORTIE confirmés."""
         return {"evenements": db.lister_evenements(limite)}
 
-    @application.post("/api/simuler/{device_id}", tags=["Démonstration"])
-    async def simuler_trajet(
-        device_id: str = "TRK-INP-01",
-        delai_s: float = Query(default=0.35, ge=0.0, le=5.0),
+    @application.get("/api/journal", tags=["Journal"])
+    async def lister_journal(
+        limite: int = Query(default=200, ge=1, le=1000),
+        apres_id: int = Query(default=0, ge=0),
     ) -> dict[str, Any]:
-        """Simule un parcours sortant puis rentrant dans la zone avec un faux rebond."""
-        zone = db.obtenir_zone()
-        c_lat, c_lon = zone["centre"]
-        # Étapes relatives au centre du polygone (~±0.0055° ≈ ±600 m)
-        etapes = [
-            (c_lat - 0.0010, c_lon - 0.0010, 8.0, 12.0),   # 1. Dedans (initial)
-            (c_lat + 0.0005, c_lon + 0.0005, 7.5, 22.0),   # 2. Dedans
-            (c_lat + 0.0048, c_lon + 0.0048, 9.0, 28.0),   # 3. Dehors (1/2 : rebond test)
-            (c_lat + 0.0015, c_lon + 0.0015, 7.0, 25.0),   # 4. Dedans (rebond annulé !)
-            (c_lat + 0.0050, c_lon + 0.0050, 8.0, 31.0),   # 5. Dehors (1/2)
-            (c_lat + 0.0062, c_lon + 0.0060, 8.5, 34.0),   # 6. Dehors (2/2 -> SORTIE !)
-            (c_lat + 0.0018, c_lon + 0.0016, 7.5, 27.0),   # 7. Dedans (1/2)
-            (c_lat + 0.0002, c_lon + 0.0001, 6.5, 18.0),   # 8. Dedans (2/2 -> ENTREE !)
-        ]
+        return {"entrees": db.lister_journal(limite=limite, apres_id=apres_id)}
 
-        resultats = []
-        for lat, lon, acc, spd in etapes:
-            res = await _enregistrer_et_diffuser(
-                Position(
-                    device_id=device_id,
-                    ts=datetime.now(timezone.utc),
-                    lat=round(lat, 6),
-                    lon=round(lon, 6),
-                    accuracy=acc,
-                    speed=spd,
-                )
-            )
-            resultats.append(res)
-            if delai_s > 0:
-                await asyncio.sleep(delai_s)
-
-        return {"device_id": device_id, "etapes": len(resultats), "resultats": resultats}
+    @application.delete("/api/journal", tags=["Journal"])
+    async def effacer_journal() -> dict[str, str]:
+        db.vider_journal()
+        return {"statut": "ok"}
 
     @application.websocket("/ws/suivi")
     async def websocket_suivi(ws: WebSocket) -> None:
         await ws_manager.connecter(ws)
+        await _log("info", "ws", f"Superviseur connecté ({len(ws_manager.clients)} actif(s))")
         try:
             while True:
-                # Maintient la connexion ouverte et répond aux pings éventuels
                 await ws.receive_text()
         except WebSocketDisconnect:
             ws_manager.deconnecter(ws)
+            await _log("info", "ws", f"Superviseur déconnecté ({len(ws_manager.clients)} actif(s))")
         except Exception:
             ws_manager.deconnecter(ws)
 
