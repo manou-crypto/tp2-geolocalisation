@@ -326,6 +326,13 @@ def create_app(db_path: str | Path | None = None) -> FastAPI:
         db.vider_journal()
         return {"statut": "ok"}
 
+    @application.delete("/api/donnees", tags=["Système"])
+    async def reinitialiser_donnees() -> dict[str, str]:
+        """Efface toutes les positions, alertes, états et entrées du journal."""
+        db.vider_donnees()
+        await ws_manager.diffuser({"type": "reset"})
+        return {"statut": "ok"}
+
     @application.websocket("/ws/suivi")
     async def websocket_suivi(ws: WebSocket) -> None:
         await ws_manager.connecter(ws)

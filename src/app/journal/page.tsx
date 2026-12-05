@@ -49,6 +49,8 @@ export default function JournalPage() {
                 ...prev,
               ].slice(0, 300);
             });
+          } else if (msg.type === "reset") {
+            setEntrees([]);
           }
         } catch {
           // Ignore trame invalide
@@ -71,6 +73,22 @@ export default function JournalPage() {
       if (resp.ok) setEntrees([]);
     } catch {
       setErreur("Impossible d'effacer le journal.");
+    }
+  }
+
+  async function toutReinitialiser() {
+    if (
+      !window.confirm(
+        "Effacer toutes les traces, alertes et entrées du journal ? (La zone délimitée sera conservée.)"
+      )
+    ) {
+      return;
+    }
+    try {
+      const resp = await fetch(`${apiUrl}/api/donnees`, { method: "DELETE" });
+      if (resp.ok) setEntrees([]);
+    } catch {
+      setErreur("Impossible de réinitialiser les données.");
     }
   }
 
@@ -118,10 +136,18 @@ export default function JournalPage() {
             <button
               type="button"
               onClick={() => void effacerJournal()}
+              className="inline-flex items-center gap-1.5 rounded-xl bg-slate-800 border border-slate-700 px-3 py-2 text-xs font-medium text-slate-200 hover:bg-slate-700 transition"
+            >
+              <Trash2 className="h-3.5 w-3.5" />
+              Vider le journal
+            </button>
+            <button
+              type="button"
+              onClick={() => void toutReinitialiser()}
               className="inline-flex items-center gap-1.5 rounded-xl bg-rose-950/60 border border-rose-800/60 px-3 py-2 text-xs font-medium text-rose-200 hover:bg-rose-900/60 transition"
             >
               <Trash2 className="h-3.5 w-3.5" />
-              Vider
+              Tout réinitialiser
             </button>
           </div>
         </div>

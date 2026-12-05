@@ -135,3 +135,11 @@ def test_api_positions_zones_libres_journal_et_websocket(tmp_path):
         )
         assert r_pna.status_code == 200
         assert r_pna.headers.get("access-control-allow-private-network") == "true"
+
+        # 6. Remise à zéro complète des données (en conservant la zone)
+        r_reset = client.delete("/api/donnees")
+        assert r_reset.status_code == 200
+        assert client.get("/api/devices").json()["devices"] == []
+        assert client.get("/api/evenements").json()["evenements"] == []
+        assert client.get("/api/journal").json()["entrees"] == []
+        assert client.get("/api/geofence").json()["nom"] == "Zone Test Cercle"

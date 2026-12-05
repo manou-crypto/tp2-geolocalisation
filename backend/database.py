@@ -341,3 +341,15 @@ class BasePositions:
     def vider_journal(self) -> None:
         with self._connexion() as conn:
             conn.execute("DELETE FROM journal")
+
+    def vider_donnees(self) -> None:
+        """Vide positions, états de géorepérage, alertes et journal (conserve la zone)."""
+        with self._connexion() as conn:
+            conn.executescript(
+                """
+                DELETE FROM position;
+                DELETE FROM geofence_state;
+                DELETE FROM geofence_event;
+                DELETE FROM journal;
+                """
+            )

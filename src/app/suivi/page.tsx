@@ -52,7 +52,7 @@ export default function SuiviPage() {
   const [terminaux, setTerminaux] = useState<Record<string, DeviceSummary>>({});
   const [selectedDevice, setSelectedDevice] = useState<string>("TOUS");
   const [alertes, setAlertes] = useState<AlerteEvent[]>([]);
-  const [derniereAlerte, setDerniereAlerte] = useState<AlerteEvent | null>(null);
+  const [alerteMasqueeCle, setAlerteMasqueeCle] = useState<string | null>(null);
   const [wsStatut, setWsStatut] = useState<"connexion" | "connecte" | "deconnecte">("connexion");
   const [erreurApi, setErreurApi] = useState<string | null>(null);
   const [recenterTick, setRecenterTick] = useState(0);
@@ -94,8 +94,18 @@ export default function SuiviPage() {
       });
       setTerminaux(mapTerm);
       setAlertes(e.evenements);
-      setDerniereAlerte(e.evenements[0] ?? null);
       setErreurApi(null);
+
+      // Nettoie les traces des terminaux qui ne sont plus en base
+      const idsActifs = new Set(d.devices.map((dev) => dev.device_id));
+      setTraces((prev) => {
+        const next: Record<string, [number, number][]> = {};
+        Object.keys(prev).forEach((k) => {
+          if (idsActifs.has(k)) next[k] = prev[k];
+        });
+        return next;
+      });
+      setSelectedDevice((cur) => (cur !== "TOUS" && !idsActifs.has(cur) ? "TOUS" : cur));
 
       await Promise.all(d.devices.map((dev) => chargerTraceTerminal(dev.device_id)));
     } catch {
@@ -152,10 +162,15 @@ export default function SuiviPage() {
                 lat: msg.lat,
                 lon: msg.lon,
               };
-              setDerniereAlerte(alerte);
-              setAlertes((prev) => [alerte, ...prev].slice(0, 30));
+              setAlertes((prev) => [alerte, ...prev].slice(0, 50));
             } else if (msg.type === "geofence") {
               setZone(msg.zone);
+            } else if (msg.type === "reset") {
+              setTraces({});
+              setTerminaux({});
+              setAlertes([]);
+              setAlerteMasqueeCle(null);
+              setSelectedDevice("TOUS");
             }
           } catch {
             // Ignore trame invalide
@@ -194,6 +209,20 @@ export default function SuiviPage() {
 
   const listeIds = Object.keys(terminaux);
   const enLigne = wsStatut === "connecte" || erreurApi === null;
+
+  // Les alertes ne concernent strictement que le terminal sélectionné
+  const alertesSelectionnees =
+    selectedDevice === "TOUS"
+      ? []
+      : alertes.filter((a) => a.device_id === selectedDevice);
+  const derniereAlerteSelection = alertesSelectionnees[0] ?? null;
+  const cleAlerte = derniereAlerteSelection
+    ? `${derniereAlerteSelection.device_id}|${derniereAlerteSelection.ts}|${derniereAlerteSelection.evenement}`
+    : null;
+  const bandeauAlerte =
+    derniereAlerteSelection && cleAlerte !== alerteMasqueeCle
+      ? derniereAlerteSelection
+      : null;
 
   return (
     <div className="mx-auto max-w-7xl lg:px-6 lg:py-6 space-y-4">
@@ -269,25 +298,25 @@ export default function SuiviPage() {
       </div>
 
       <div className="px-4 lg:px-0 space-y-4">
-        {/* Bandeau d'alerte */}
-        {derniereAlerte && (
+        {/* Bandeau d'alerte (uniquement pour le terminal sélectionné) */}
+        {bandeauAlerte && (
           <div
             role="alert"
             className={`flex items-center justify-between gap-3 rounded-2xl px-4 py-3 text-sm font-medium text-white shadow-md ${
-              derniereAlerte.evenement === "SORTIE" ? "bg-rose-600" : "bg-emerald-600"
+              bandeauAlerte.evenement === "SORTIE" ? "bg-rose-600" : "bg-emerald-600"
             }`}
           >
             <div className="flex items-center gap-2.5">
               <Bell className="h-4 w-4 shrink-0" />
               <span>
-                <strong>{derniereAlerte.evenement}</strong> — {derniereAlerte.device_id} (
-                {derniereAlerte.zone_nom}) ·{" "}
-                {new Date(derniereAlerte.ts).toLocaleTimeString("fr-FR")}
+                <strong>{bandeauAlerte.evenement}</strong> — {bandeauAlerte.device_id} (
+                {bandeauAlerte.zone_nom}) ·{" "}
+                {new Date(bandeauAlerte.ts).toLocaleTimeString("fr-FR")}
               </span>
             </div>
             <button
               type="button"
-              onClick={() => setDerniereAlerte(null)}
+              onClick={() => setAlerteMasqueeCle(cleAlerte)}
               aria-label="Fermer l'alerte"
               className="rounded-lg p-1 hover:bg-white/15"
             >
@@ -375,13 +404,21 @@ export default function SuiviPage() {
             <div className="rounded-3xl bg-white p-5 shadow-sm border border-slate-200/70">
               <h2 className="text-sm font-bold text-slate-900 flex items-center gap-2 mb-3">
                 <Bell className="h-4 w-4 text-orange-500" />
-                Alertes récentes
+                {selectedDevice === "TOUS"
+                  ? "Alertes récentes"
+                  : `Alertes · ${selectedDevice}`}
               </h2>
-              {alertes.length === 0 ? (
-                <p className="text-xs text-slate-400">Aucun franchissement enregistré.</p>
+              {selectedDevice === "TOUS" ? (
+                <p className="text-xs text-slate-400">
+                  Sélectionnez un terminal pour afficher uniquement ses alertes.
+                </p>
+              ) : alertesSelectionnees.length === 0 ? (
+                <p className="text-xs text-slate-400">
+                  Aucun franchissement enregistré pour {selectedDevice}.
+                </p>
               ) : (
                 <ul className="max-h-60 overflow-y-auto space-y-2 pr-1">
-                  {alertes.map((a, i) => (
+                  {alertesSelectionnees.map((a, i) => (
                     <li
                       key={`${a.device_id}-${a.ts}-${i}`}
                       className="rounded-2xl bg-slate-50 border border-slate-100 p-3 text-xs"

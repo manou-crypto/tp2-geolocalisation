@@ -103,11 +103,16 @@ export interface WsMessageJournal extends JournalEntry {
   type: "journal";
 }
 
+export interface WsMessageReset {
+  type: "reset";
+}
+
 export type WsMessage =
   | WsMessagePosition
   | WsMessageAlerte
   | WsMessageGeofence
-  | WsMessageJournal;
+  | WsMessageJournal
+  | WsMessageReset;
 
 const STORAGE_KEY_API = "geotrack_api_url";
 const LEGACY_STORAGE_KEY_API = "tp2_api_url";
